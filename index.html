@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>سیگنال اسمارت مانی</title>
+<style>
+  body{font-family:Tahoma,sans-serif;margin:0;padding:12px;background:#111;color:#eee}
+  .card{background:#1c1c1c;border-radius:12px;padding:12px;margin-bottom:12px}
+  label{display:block;margin:10px 0 4px;font-size:14px;color:#aaa}
+  input,select,textarea,button{width:100%;box-sizing:border-box;padding:12px;border-radius:8px;border:1px solid #333;background:#222;color:#eee;font-size:16px}
+  textarea{height:80px;direction:ltr;font-family:monospace;font-size:13px}
+  button{background:#2a7;border:none;font-weight:bold;margin-top:10px;color:#000}
+  .row{display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid #2a2a2a;gap:8px}
+  .buy{color:#3d6;font-weight:bold}.sell{color:#f55;font-weight:bold}.none{color:#fb0;font-weight:bold}
+  small{color:#888;line-height:1.7}
+  h3{margin:4px 0 8px}
+</style>
+</head>
+<body>
+
+<div class="card">
+  <label>نماد</label>
+  <select id="symbol" onchange="setContract()">
+    <option value="XAU/USD">XAUUSD (طلا)</option>
+    <option value="EUR/USD">EURUSD</option>
+  </select>
+
+  <label>سرمایه (دلار)</label>
+  <input id="capital" type="number" value="1000">
+
+  <label>ریسک هر معامله (٪)</label>
+  <input id="risk" type="number" step="0.1" value="0.75">
+
+  <label>اندازه قرارداد</label>
+  <input id="contract" type="number" value="100">
+  <small>طلا: 100 اونس | EURUSD: 100000 (با مشخصات بروکرت چک کن)</small>
+
+  <label>تایم‌فریم ورود</label>
+  <select id="tf">
+    <option value="15min" selected>M15</option>
+    <option value="1h">H1</option>
+  </select>
+
+  <label>کلید API تویلدیتا (رایگان از twelvedata.com)</label>
+  <input id="apikey" type="text" placeholder="کلید API">
+  <button onclick="fetchData()">دریافت داده و سیگنال</button>
+</div>
+
+<div class="card">
+  <label>کندل‌های H4 (برای بایاس): زمان,باز,سقف,کف,بسته از قدیمی به جدید</label>
+  <textarea id="rawH4" placeholder="2026-12-10 08:00:00,4500,4520,4490,4510"></textarea>
+  <label>کندل‌های تایم‌فریم ورود (همان فرمت)</label>
+  <textarea id="raw" placeholder="2026-12-10 10:00:00,4500,4505,4495,4502"></textarea>
+  <button onclick="fromPaste()">محاسبه از داده paste شده</button>
+</div>
+
+<div class="card">
+  <h3>فیلتر اخبار</h3>
+  <small>هر خبر پرتأثیر را در یک خط با زمان <b>UTC</b> بنویس، مثلاً: 2026-12-15 13:30. تا ۳۰ دقیقه قبل و بعد از هر خبر، سیگنال بلاک می‌شود.</small>
+  <textarea id="news" placeholder="2026-12-15 13:30&#10;2026-12-17 19:00"></textarea>
+  <button onclick="saveNews()">ذخیره اخبار</button>
+  <div id="newsWarn"></div>
+</div>
+
+<div class="card" id="out">آماده‌ام. داده‌ها را وارد کن.</div>
+
+<div class="card">
+  <h3>تاریخچه سیگنال‌ها</h3>
+  <small id="histList">هنوز سیگنالی ثبت نشده</small>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const WINDOW_MS = 30 * 60 * 1000;
+
+function setContract(){
+  $('contract').value = $('symbol').value === 'XAU/USD' ? 100 : 100000;
+}
+function digits(){ return $('symbol').value === 'XAU/USD' ? 2 : 5; }
+
+function parseTime(s){
+  s = s.trim();
+  const n = Number(s);
+  if (!isNaN(n) && s !== '') return n > 1e12 ? n : n * 1000;
+  let iso = s.replace(' ', 'T');
+  if (!/[Zz]|[+-]\d{2}:?\d{2}$/.test(iso)) iso += 'Z';
+  return Date.parse(iso);
+}
+
+function atr(c, p = 14){
+  const tr = c.map((x, i) => i === 0 ? x.high - x.low :
+    Math.max(x.high - x.low, Math.abs(x.high - c[i-1].close), Math.abs(x.low - c[i-1].close)));
+  return tr.map((_, i) => i < p - 1 ? null : tr.slice(i - p + 1, i + 1).reduce((a, b) => a + b, 0) / p);
+}
+
+// سوئینگ‌های سقف و کف (فراکتال)
+function swings(c, L = 2){
+  const s = [];
+  for (let i = L; i < c.length - L; i++){
+    let hi = true, lo = true;
+    for (let k = 1; k <= L; k++){
+      if (c[i].high <= c[i-k].high || c[i].high <= c[i+k].high) hi = false;
+      if (c[i].low  >= c[i-k].low  || c[i].low  >= c[i+k].low)  lo = false;
+    }
+    if (hi) s.push({i, p: c[i].high, t: 'H'});
+    if (lo) s.push({i, p: c[i].low,  t: 'L'});
+  }
+  return s.sort((a, b) => a.i - b.i);
+}
+
+// بایاس ساختار: HH+HL = خرید، LH+LL = فروش
+function bias(h){
+  const s = swings(h);
+  const highs = s.filter(x => x.t === 'H'), lows = s.filter(x => x.t === 'L');
+  if (highs.length < 2 || lows.length < 2) return 'none';
+  const lH = highs.at(-1), pH = highs.at(-2), lL = lows.at(-1), pL = lows.at(-2);
+  if (lH.p > pH.p && lL.p > pL.p) return 'buy';
+  if (lH.p < pH.p && lL.p < pL.p) return 'sell';
+  return 'none';
+}
+
+// FVG: شکاف بین سایه کندل i-2 و i
+function fvgs(c){
+  const z = [];
+  for (let i = 2; i < c.length; i++){
+    if (c[i].low > c[i-2].high) z.push({dir: 'buy',  bot: c[i-2].high, top: c[i].low,  i: i-1});
+    if (c[i].high < c[i-2].low) z.push({dir: 'sell', bot: c[i].high,  top: c[i-2].low, i: i-1});
+  }
+  return z;
+}
+
+// سیگنال SMC روی تایم‌فریم ورود
+function smcSignal(b, e){
+  if (b === 'none') return {none: 'بایاس H4 نامشخص است (ساختار روند واضح نیست)'};
+  const isBuy = b === 'buy';
+  const A = atr(e).at(-1);
+  if (!A) return {none: 'داده کافی نیست'};
+  const n = e.length - 1, start = Math.max(0, n - 25);
+  const s = swings(e);
+
+  // آخرین سطح نقدینگی (کف برای خرید، سقف برای فروش)
+  const pivots = s.filter(x => (isBuy ? x.t === 'L' : x.t === 'H') && x.i < n - 3);
+  if (!pivots.length) return {none: 'سطح نقدینگی مشخصی پیدا نشد'};
+  const piv = pivots.at(-1);
+
+  // روب: شکستن سطح و بستن برگشتی
+  let sweepIdx = -1;
+  for (let j = start; j <= n; j++){
+    if (isBuy  && e[j].low  < piv.p && e[j].close > piv.p) sweepIdx = j;
+    if (!isBuy && e[j].high > piv.p && e[j].close < piv.p) sweepIdx = j;
+  }
+  if (sweepIdx < 0) return {none: 'روب نقدینگی اخیراً رخ نداده'};
+
+  const seg = e.slice(sweepIdx, n + 1);
+  const extreme = isBuy ? Math.min(...seg.map(x => x.low)) : Math.max(...seg.map(x => x.high));
+
+  // FVG در جهت بایاس بعد از روب
+  const zones = fvgs(e).filter(z => z.dir === b && z.i >= sweepIdx);
+  if (!zones.length) return {none: 'FVG هم‌جهت بعد از روب ساخته نشده'};
+  const z = zones.at(-1);
+
+  const last = e[n];
+  const inZone = last.low <= z.top && last.high >= z.bot;
+  if (!inZone) return {none: 'قیمت هنوز وارد ناحیه FVG نشده'};
+
+  const entry = last.close;
+  const sl = isBuy ? extreme - 0.2 * A : extreme + 0.2 * A;
+  const targets = s.filter(x => isBuy ? (x.t === 'H' && x.p > entry) : (x.t === 'L' && x.p < entry));
+  const tp = targets.length
+    ? (isBuy ? Math.min(...targets.map(x => x.p)) : Math.max(...targets.map(x => x.p)))
+    : (isBuy ? entry + 3 * A : entry - 3 * A);
+
+  const risk = Math.abs(entry - sl), reward = Math.abs(tp - entry);
+  if (risk <= 0 || reward / risk < 2) return {none: 'نسبت سود به ضرر کمتر از ۱ به ۲ است'};
+
+  return {dir: b, entry, sl, tp, rr: reward / risk, candle: last};
+}
+
+// فیلتر خبر
+function newsList(){
+  return (localStorage.getItem('news') || '').split('\n').map(s => s.trim()).filter(Boolean)
+    .map(l => ({line: l, t: parseTime(l)})).filter(x => !isNaN(x.t));
+}
+function newsHit(ts){
+  return newsList().find(x => Math.abs(ts - x.t) <= WINDOW_MS) || null;
+}
+function saveNews(){
+  localStorage.setItem('news', $('news').value);
+  renderNewsWarn();
+}
+function renderNewsWarn(){
+  const now = Date.now();
+  const soon = newsList().filter(x => x.t > now && x.t - now <= 60 * 60 * 1000);
+  $('newsWarn').innerHTML = soon.length
+    ? `<small class="sell">خبر در ۶۰ دقیقه آینده: ${soon.map(x => x.line).join(' | ')}</small>` : '';
+}
+
+function run(h4, e){
+  if (h4.length < 30 || e.length < 40) return {none: 'حداقل ۳۰ کندل H4 و ۴۰ کندل تایم‌فریم ورود لازم است'};
+  const b = bias(h4);
+  const r = smcSignal(b, e);
+  if (r.none) return r;
+
+  const capital = +$('capital').value, riskPct = +$('risk').value, contract = +$('contract').value;
+  const dist = Math.abs(r.entry - r.sl);
+  const riskMoney = capital * riskPct / 100;
+  const lots = Math.floor((riskMoney / (dist * contract)) * 100) / 100;
+  if (lots < 0.01) return {none: 'حجم محاسبه‌شده کمتر از حداقل لات است. سرمایه را بررسی کن'};
+  const rewardMoney = lots * Math.abs(r.tp - r.entry) * contract;
+
+  const news = newsHit(r.candle.t);
+  return {...r, lots, riskMoney, rewardMoney, news, bias: b,
+          symbol: $('symbol').value, tf: $('tf').value};
+}
+
+function show(r){
+  const d = digits();
+  if (r.error){ $('out').innerHTML = `<span class="sell">${r.error}</span>`; return; }
+  if (r.none){
+    $('out').innerHTML = `<h3 class="none">بدون سیگنال</h3><small>${r.none}</small>`;
+    return;
+  }
+  if (r.news){
+    $('out').innerHTML = `<h3 class="sell">سیگنال بلاک شد (فیلتر خبر)</h3>
+      <small>نزدیک این خبر است: ${r.news.line} (UTC). تا ۳۰ دقیقه بعد از خبر وارد نشو.</small>`;
+    return;
+  }
+  const t = new Date(r.candle.t);
+  const dirTxt = r.dir === 'buy' ? '<span class="buy">خرید (BUY)</span>' : '<span class="sell">فروش (SELL)</span>';
+  $('out').innerHTML = `
+    <h3>سیگنال ${dirTxt}</h3>
+    <div class="row"><span>نماد</span><span>${r.symbol} | ${r.tf} | بایاس H4: ${r.bias === 'buy' ? 'صعودی' : 'نزولی'}</span></div>
+    <div class="row"><span>تاریخ</span><span>${t.toLocaleDateString('fa-IR', {timeZone:'UTC'})}</span></div>
+    <div class="row"><span>زمان کندل (UTC)</span><span>${t.toLocaleTimeString('fa-IR', {timeZone:'UTC'})}</span></div>
+    <div class="row"><span>قیمت ورود</span><span>${r.entry.toFixed(d)}</span></div>
+    <div class="row"><span>حد ضرر (SL)</span><span>${r.sl.toFixed(d)}</span></div>
+    <div class="row"><span>حد سود (TP)</span><span>${r.tp.toFixed(d)}</span></div>
+    <div class="row"><span>حجم پیشنهادی</span><span>${r.lots.toFixed(2)} لات</span></div>
+    <div class="row"><span>ریسک (پول در معرض ضرر)</span><span>${r.riskMoney.toFixed(2)} $</span></div>
+    <div class="row"><span>سود هدف تقریبی</span><span>${r.rewardMoney.toFixed(2)} $</span></div>
+    <div class="row"><span>نسبت سود به ضرر</span><span>1 به ${r.rr.toFixed(2)}</span></div>
+    <small>اعداد را با نمودار خودت تطبیق بده و قبل از ورود، حجم را با مشخصات بروکرت چک کن. روی دمو امتحان کن.</small>`;
+  saveHist(r);
+}
+
+function saveHist(r){
+  const list = JSON.parse(localStorage.getItem('sigs2') || '[]');
+  list.unshift({when: new Date().toLocaleString('fa-IR'), sym: r.symbol, dir: r.dir, lots: r.lots});
+  localStorage.setItem('sigs2', JSON.stringify(list.slice(0, 20)));
+  renderHist();
+}
+function renderHist(){
+  const list = JSON.parse(localStorage.getItem('sigs2') || '[]');
+  $('histList').innerHTML = list.length ? list.slice(0, 10).map(s =>
+    `<div class="row"><span>${s.when}</span><span>${s.sym} ${s.dir === 'buy' ? 'خرید' : 'فروش'} ${s.lots} لات</span></div>`
+  ).join('') : 'هنوز سیگنالی ثبت نشده';
+}
+
+async function getSeries(sym, interval, key){
+  const url = `https://api.twelvedata.com/time_series?symbol=${encodeURIComponent(sym)}&interval=${interval}&outputsize=150&timezone=UTC&apikey=${key}`;
+  const j = await (await fetch(url)).json();
+  if (j.status === 'error') throw new Error(j.message);
+  return j.values.slice().reverse().map(v => ({
+    t: parseTime(v.datetime), open: +v.open, high: +v.high, low: +v.low, close: +v.close
+  }));
+}
+
+async function fetchData(){
+  const key = $('apikey').value.trim();
+  if (!key){ alert('کلید API را وارد کن یا از بخش paste استفاده کن'); return; }
+  $('out').innerHTML = 'در حال دریافت داده...';
+  try{
+    const sym = $('symbol').value;
+    const [h4, e] = await Promise.all([getSeries(sym, '4h', key), getSeries(sym, $('tf').value, key)]);
+    show(run(h4, e));
+  } catch (err){
+    $('out').innerHTML = `<span class="sell">خطا: ${err.message}</span>`;
+  }
+}
+
+function fromPaste(){
+  try{
+    const parse = txt => txt.trim().split('\n').filter(Boolean).map(l => {
+      const p = l.split(',');
+      return {t: parseTime(p[0]), open: +p[1], high: +p[2], low: +p[3], close: +p[4]};
+    });
+    show(run(parse($('rawH4').value), parse($('raw').value)));
+  } catch (err){
+    $('out').innerHTML = '<span class="sell">فرمت داده اشتباه است</span>';
+  }
+}
+
+$('news').value = localStorage.getItem('news') || '';
+setContract();
+renderHist();
+renderNewsWarn();
+</script>
+</body>
+</html>
